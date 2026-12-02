@@ -183,21 +183,91 @@ function adminLogout() {
   document.getElementById('page-admin').classList.remove('hidden');
 }
 
-function renderAdmin() {
-  const plans = allRecords.filter(r => r.type === 'plan');
-  const container = document.getElementById('adminContent');
-  if(!plans.length) { container.innerHTML = '<div class="p-8 text-center text-gray-400"><p>ยังไม่มีข้อมูลการส่งแผน</p></div>'; return; }
+// ============ MONTH HELPERS ============
+const MONTHS_TH = ["","มกราคม","กุมภาพันธ์","มีนาคม","เมษายน","พฤษภาคม","มิถุนายน","กรกฎาคม","สิงหาคม","กันยายน","ตุลาคม","พฤศจิกายน","ธันวาคม"];
+let adminMonth = 'all';
 
-  let html = `<div class="overflow-x-auto"><table class="w-full text-sm">
-    <thead><tr class="text-xs text-gray-500 border-b border-gray-200 bg-gray-50/50"><th class="py-3 px-3 text-left rounded-tl-xl">#</th><th class="py-3 px-3 text-left">ชื่อ-นามสกุล</th><th class="py-3 px-3 text-left">กลุ่มชั้น</th><th class="py-3 px-3 text-left">วิชา</th><th class="py-3 px-3 text-center">คะแนน</th><th class="py-3 px-3 text-center">เฉลี่ย 10</th><th class="py-3 px-3 text-center">สถานะ</th><th class="py-3 px-3 text-center rounded-tr-xl">จัดการ</th></tr></thead><tbody>`;
+// แปลงค่าวันที่จาก Google Sheets ให้เป็น วัน/เดือน/ปี (พ.ศ.)
+// รองรับทั้ง "Fri Sep 29 2569 00:00:00 GMT+0700", "29/9/2569", ISO และกรณีแยกช่อง date_day/date_month/date_year
+const MON_EN = {Jan:1,Feb:2,Mar:3,Apr:4,May:5,Jun:6,Jul:7,Aug:8,Sep:9,Oct:10,Nov:11,Dec:12};
+function bkkParts(v) { const d = new Date(v); if (isNaN(d)) return null; const t = new Date(d.getTime() + 7 * 3600000); return { d: t.getUTCDate(), m: t.getUTCMonth() + 1, y: t.getUTCFullYear() }; }
+function toBE(y) { return y < 2400 ? y + 543 : y; }
+function getPlanDate(r) {
+  const m0 = parseInt(r.date_month), y0 = parseInt(r.date_year);
+  if (m0 >= 1 && m0 <= 12 && y0) return { d: parseInt(r.date_day) || '', m: m0, y: toBE(y0) };
+  const s = String(r.date_day || '').trim(); let p = null, x;
+  if ((x = s.match(/^[A-Za-z]{3},? ([A-Za-z]{3}) (\d{1,2}),? (\d{4})/)) && MON_EN[x[1]]) p = { d: +x[2], m: MON_EN[x[1]], y: +x[3] };
+  else if ((x = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/))) p = { d: +x[1], m: +x[2], y: +x[3] };
+  else if (/^\d{4}-\d{2}-\d{2}T/.test(s)) p = bkkParts(s);
+  if (!p && r.submitted_at) p = bkkParts(r.submitted_at);
+  if (!p || !p.m || p.m < 1 || p.m > 12) return null;
+  p.y = toBE(p.y); return p;
+}
+function formatPlanDate(r) { const p = getPlanDate(r); return p ? `${p.d} ${MONTHS_TH[p.m]} ${p.y}`.trim() : '-'; }
+// Google Sheets แปลงห้อง เช่น "5/9" เป็นวันที่ — แปลงกลับให้แสดงเป็น "5/9"
+function fmtClass(v) { const s = String(v == null ? '' : v); if (/^\d{4}-\d{2}-\d{2}T/.test(s)) { const p = bkkParts(s); if (p) return p.d + '/' + p.m; } return s; }
+
+// เดือน/ปี (พ.ศ.) ที่ส่งแผน
+function getYM(r) {
+  const p = getPlanDate(r); if (!p) return null;
+  return { key: p.y * 100 + p.m, label: MONTHS_TH[p.m] + ' ' + p.y };
+}
+function monthKeyOf(r) { const ym = getYM(r); return ym ? ym.key : 0; }
+function monthLabelOf(r) { const ym = getYM(r); return ym ? ym.label : '-'; }
+function buildMonthly(plans) {
+  const map = {};
+  plans.forEach(r => {
+    const ym = getYM(r); const k = ym ? ym.key : 0;
+    if (!map[k]) map[k] = { key: k, label: ym ? ym.label : 'ไม่ระบุเดือน', total: 0, approved: 0, sum: 0 };
+    const g = map[k]; g.total++;
+    if (r.status === 'อนุมัติ') { g.approved++; g.sum += Number(r.score_avg10) || 0; }
+  });
+  return Object.values(map).sort((a, b) => b.key - a.key);
+}
+
+function renderAdmin() {
+  const allPlans = allRecords.filter(r => r.type === 'plan');
+  const container = document.getElementById('adminContent');
+  if(!allPlans.length) { container.innerHTML = '<div class="p-8 text-center text-gray-400"><p>ยังไม่มีข้อมูลการส่งแผน</p></div>'; return; }
+
+  const months = buildMonthly(allPlans);
+  if (adminMonth !== 'all' && !months.some(m => String(m.key) === adminMonth)) adminMonth = 'all';
+  const plans = adminMonth === 'all' ? allPlans : allPlans.filter(r => String(monthKeyOf(r)) === adminMonth);
+  const selLabel = adminMonth === 'all' ? 'ทุกเดือน' : (months.find(m => String(m.key) === adminMonth) || {}).label;
+
+  // Monthly summary + filter
+  let html = `<div class="flex flex-wrap items-center gap-3 mb-4 no-print">
+    <i data-lucide="calendar" class="w-5 h-5 text-red-500"></i>
+    <label for="adminMonthSel" class="text-sm font-medium text-gray-700">เดือนที่ส่งแผน</label>
+    <select id="adminMonthSel" onchange="adminMonth=this.value;renderAdmin()" class="flex-1 min-w-[180px] max-w-xs px-4 py-2.5 rounded-xl bg-white border border-gray-300 focus:ring-2 focus:ring-red-500 outline-none">
+      <option value="all" ${adminMonth==='all'?'selected':''}>ทุกเดือน (${allPlans.length} แผน)</option>
+      ${months.map(m => `<option value="${m.key}" ${String(m.key)===adminMonth?'selected':''}>${m.label} (${m.total} แผน)</option>`).join('')}
+    </select>
+  </div>
+  <h2 class="font-heading font-bold text-base text-gray-800 mb-2">สรุปรายเดือน</h2>
+  <div class="overflow-x-auto mb-6"><table class="w-full text-sm border border-gray-100 rounded-xl">
+    <thead><tr class="text-xs text-gray-500 bg-gray-50"><th class="py-2 px-3 text-left">เดือน</th><th class="py-2 px-3 text-center">ส่งทั้งหมด</th><th class="py-2 px-3 text-center">อนุมัติ</th><th class="py-2 px-3 text-center">รออนุมัติ</th><th class="py-2 px-3 text-center">คะแนนเฉลี่ย (10)</th></tr></thead><tbody>`;
+  months.forEach(m => {
+    const sel = String(m.key) === adminMonth;
+    html += `<tr onclick="adminMonth='${sel ? 'all' : m.key}';renderAdmin()" class="border-t border-gray-100 cursor-pointer hover:bg-red-50/50 ${sel ? 'bg-red-50 font-bold' : ''}">
+      <td class="py-2 px-3">${m.label}</td><td class="py-2 px-3 text-center font-bold">${m.total}</td>
+      <td class="py-2 px-3 text-center text-emerald-600">${m.approved}</td><td class="py-2 px-3 text-center text-amber-600">${m.total - m.approved}</td>
+      <td class="py-2 px-3 text-center font-bold text-blue-600">${m.approved ? (m.sum / m.approved).toFixed(2) : '-'}</td></tr>`;
+  });
+  html += `</tbody></table></div>
+  <h2 class="font-heading font-bold text-base text-gray-800 mb-2">รายการแผน: ${selLabel} (${plans.length} แผน)</h2>`;
+
+  html += `<div class="overflow-x-auto"><table class="w-full text-sm">
+    <thead><tr class="text-xs text-gray-500 border-b border-gray-200 bg-gray-50/50"><th class="py-3 px-3 text-left rounded-tl-xl">#</th><th class="py-3 px-3 text-left">ชื่อ-นามสกุล</th><th class="py-3 px-3 text-left">กลุ่มชั้น</th><th class="py-3 px-3 text-left">วิชา</th><th class="py-3 px-3 text-center">เดือนที่ส่ง</th><th class="py-3 px-3 text-center">คะแนน</th><th class="py-3 px-3 text-center">เฉลี่ย 10</th><th class="py-3 px-3 text-center">สถานะ</th><th class="py-3 px-3 text-center rounded-tr-xl no-print">จัดการ</th></tr></thead><tbody>`;
   plans.forEach((r,i) => {
     html += `<tr class="border-b border-gray-100 hover:bg-blue-50/50 transition-colors">
       <td class="py-3 px-3 text-gray-500">${i+1}</td><td class="py-3 px-3 font-medium text-gray-800">${esc(r.name)}</td>
       <td class="py-3 px-3 text-gray-600">${esc(r.grade)}</td><td class="py-3 px-3 text-gray-600">${esc(r.subject)}</td>
+      <td class="py-3 px-3 text-center text-gray-600 whitespace-nowrap">${monthLabelOf(r)}</td>
       <td class="py-3 px-3 text-center font-bold text-gray-700">${r.score_obtained||0}/${r.score_total||50}</td>
-      <td class="py-3 px-3 text-center font-bold text-blue-600">${(r.score_avg10||0).toFixed(2)}</td>
+      <td class="py-3 px-3 text-center font-bold text-blue-600">${(Number(r.score_avg10)||0).toFixed(2)}</td>
       <td class="py-3 px-3 text-center"><span class="px-2.5 py-1 rounded-full text-xs font-medium ${r.status==='อนุมัติ'?'bg-emerald-100 text-emerald-700':'bg-amber-100 text-amber-700'}">${r.status}</span></td>
-      <td class="py-3 px-3 text-center"><div class="flex justify-center gap-1.5">
+      <td class="py-3 px-3 text-center no-print"><div class="flex justify-center gap-1.5">
         <button onclick="openScoring('${r.__backendId}')" class="p-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-600 transition-all border border-blue-100" title="ให้คะแนน"><i data-lucide="edit-3" class="w-4 h-4"></i></button>
         <button onclick="openLink('${esc(r.link)}')" class="p-1.5 rounded-lg bg-green-50 hover:bg-green-100 text-green-600 transition-all border border-green-100" title="ดูแผน"><i data-lucide="external-link" class="w-4 h-4"></i></button>
         <button onclick="openDeleteModal('${r.__backendId}')" class="p-1.5 rounded-lg bg-red-50 hover:bg-red-100 text-red-600 transition-all border border-red-100" title="ลบ"><i data-lucide="trash-2" class="w-4 h-4"></i></button>
@@ -239,7 +309,7 @@ function renderScoringStep() {
   let html = `<div class="flex items-center justify-between mb-4 border-b border-gray-100 pb-3">
     <div>
       <h2 class="font-heading font-bold text-xl text-gray-800">ให้คะแนน: ${esc(r.name)}</h2>
-      <p class="text-sm text-gray-500 mt-1">${esc(r.grade)} | ${esc(r.subject)} | ห้อง ${esc(r.classroom)}</p>
+      <p class="text-sm text-gray-500 mt-1">${esc(r.grade)} | ${esc(r.subject)} | ห้อง ${esc(fmtClass(r.classroom))}</p>
     </div>
     <button onclick="closeScoringModal()" class="p-2 rounded-xl hover:bg-gray-100 text-gray-500 transition-colors"><i data-lucide="x" class="w-5 h-5"></i></button>
   </div>
